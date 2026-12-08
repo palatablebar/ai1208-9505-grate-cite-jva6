@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grate-boiler-cite"
+version = "0.1.0"
+description = "Incremental stream parser and revoked SOP blocker for grate incinerator combustion regulation QA"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

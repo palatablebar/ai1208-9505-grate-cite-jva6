@@ -1,0 +1,65 @@
+{
+  "stream_hub": {
+    "max_session_buffer_bytes": 65536,
+    "global_buffer_quota_bytes": 1048576,
+    "compact_threshold_bytes": 8192,
+    "max_active_sessions": 64
+  },
+  "parser": {
+    "max_nesting_depth": 4,
+    "max_frame_chars": 16384,
+    "early_emit_narrative_bytes": 256,
+    "strip_leading_bom": true
+  },
+  "safety_bounds": {
+    "min_furnace_temp_c": 850.0,
+    "max_furnace_temp_c": 1150.0,
+    "min_flue_o2_pct": 4.5,
+    "max_flue_o2_pct": 11.0,
+    "max_damper_delta_pct": 15.0,
+    "min_grate_speed_hz": 10.0,
+    "max_grate_speed_hz": 60.0,
+    "max_bed_height_mm": 950.0,
+    "min_bed_height_mm": 220.0
+  },
+  "default_sops": [
+    {
+      "doc_id": "SOP-GRATE-01",
+      "revision": "2026.03",
+      "title": "生活垃圾焚烧炉排稳燃与一次风调节规程",
+      "status": "active",
+      "allowed_params": [
+        "primary_air_damper",
+        "secondary_air_damper",
+        "grate_speed_hz",
+        "feeder_stroke_mm",
+        "bed_height_mm"
+      ]
+    },
+    {
+      "doc_id": "SOP-GRATE-02",
+      "revision": "2026.02",
+      "title": "焚烧炉烟气氧量与二燃室温度控制规程",
+      "status": "active",
+      "allowed_params": [
+        "primary_air_damper",
+        "secondary_air_damper",
+        "flue_recirc_valve"
+      ]
+    },
+    {
+      "doc_id": "SOP-GRATE-01",
+      "revision": "2024.11",
+      "title": "旧版炉排超温压风应急规程（已废止）",
+      "status": "revoked",
+      "revocation_reason": "旧版允许炉膛温度低于850℃时压减一次风，违反GB 18485-2014稳燃要求"
+    },
+    {
+      "doc_id": "SOP-ASH-04",
+      "revision": "2023.06",
+      "title": "炉排急推排渣临时规程（已废止）",
+      "status": "revoked",
+      "revocation_reason": "已由SOP-GRATE-01#2026.03合并替代，禁止急推超限"
+    }
+  ]
+}
