@@ -215,7 +215,51 @@ class TestCliAndHttp(unittest.TestCase):
 
             st_q, q_list = _http_json(f"{base}/api/v1/quarantine?session_id=http-stale")
             self.assertEqual(st_q, 200)
-            self.assertEqual(q_list["summary"]["total_count"], 1)
+            reason_codes = {item["reason_code"] for item in q_list["items"]}
+            # Staged adjustment evicted as stale plus the abandonment marker that
+            # guarantees the cut session leaves a traceable quarantine record.
+            self.assertIn("STALE_POLICY_VERSION", reason_codes)
+            self.assertIn("SESSION_ABANDONED", reason_codes)
+            self.assertEqual(q_list["summary"]["total_count"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+            coord.close()
+
+    def test_http_abandon_endpoint_persists_unclosed_frame(self) -> None:
+        coord = GrateBoilerCiteCoordinator(self._data_dir / "http_abandon")
+        server = create_http_server(coord, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            st, created = _http_json(
+                f"{base}/api/v1/sessions",
+                method="POST",
+                payload={"unit_id": "G1", "session_id": "http-cut"},
+            )
+            self.assertEqual(st, 201)
+            st, _ = _http_json(
+                f"{base}/api/v1/sessions/http-cut/chunks",
+                method="POST",
+                payload={"text": "[[cite:SOP-GRATE-01#2026.03|HTTP断流未闭合"},
+            )
+            self.assertEqual(st, 200)
+            st, abandoned = _http_json(
+                f"{base}/api/v1/sessions/http-cut/abandon",
+                method="POST",
+                payload={"reason": "client disconnected"},
+            )
+            self.assertEqual(st, 200)
+            codes = {q["reason_code"] for q in abandoned["quarantined"]}
+            self.assertIn("TRUNCATED_EOF_FRAME", codes)
+            self.assertIn("SESSION_ABANDONED", codes)
+
+            st_q, q_list = _http_json(f"{base}/api/v1/quarantine?session_id=http-cut")
+            self.assertEqual(st_q, 200)
+            self.assertGreaterEqual(q_list["summary"]["total_count"], 2)
         finally:
             server.shutdown()
             server.server_close()

@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ from grate_boiler_cite.citation_answer_fsm import (
 from grate_boiler_cite.furnace_stream_hub import (
     BackpressureQuotaError,
     FurnaceStreamHub,
+    SessionClosedError,
     StreamHubConfig,
     StreamSessionDescriptor,
 )
@@ -69,11 +70,13 @@ def load_defaults_json() -> dict[str, Any]:
 class _PipelineState:
     lexer: BracketCiteLexer
     fsm: CitationAnswerFsm
+    lock: threading.RLock = field(default_factory=threading.RLock)
     retain_events: bool = False
     canonical_events: list[dict[str, Any]] | None = None
     canonical_event_count: int = 0
     last_narrative_byte_end: int = -1
     last_narrative_char_end: int = -1
+    closed: bool = False
 
 
 def _record_canonical(pipe: _PipelineState, events: list[ParsedEvent]) -> None:
@@ -138,6 +141,7 @@ class GrateBoilerCiteCoordinator:
             compact_threshold_bytes=int(raw_hub.get("compact_threshold_bytes", 8192)),
             max_active_sessions=int(raw_hub.get("max_active_sessions", 64)),
             strip_leading_bom=bool(raw_parser.get("strip_leading_bom", True)),
+            checkpoint_min_interval_bytes=int(raw_hub.get("checkpoint_min_interval_bytes", 4096)),
         )
         self._lexer_config = lexer_config or LexerConfig(
             max_nesting_depth=int(raw_parser.get("max_nesting_depth", 4)),
@@ -153,7 +157,10 @@ class GrateBoilerCiteCoordinator:
         self._guard = SopRevocationGuard(self._store, self._safety_bounds)
         self._quarantine = RevokedRefQuarantineService(self._store)
         self._arbiter = AdviceCommitArbiter(self._store, self._guard, self._quarantine)
-        self._lock = threading.RLock()
+        # Registry lock guards the pipeline map. Feed serialization is per session
+        # (each _PipelineState carries its own RLock) so concurrent boiler units
+        # process their 16-byte shards in parallel without a global convoy.
+        self._registry_lock = threading.RLock()
         self._pipelines: dict[str, _PipelineState] = {}
 
     @property
@@ -183,7 +190,7 @@ class GrateBoilerCiteCoordinator:
         *,
         retain_events: bool = False,
     ) -> StreamSessionDescriptor:
-        with self._lock:
+        with self._registry_lock:
             desc = self._hub.open_session(unit_id=unit_id, session_id=session_id)
             self._pipelines[desc.session_id] = _PipelineState(
                 lexer=BracketCiteLexer(self._lexer_config),
@@ -194,6 +201,21 @@ class GrateBoilerCiteCoordinator:
             self._arbiter.register_session(desc.session_id, desc.unit_id, desc.bound_policy_version)
             return desc
 
+    def _get_or_create_pipeline(self, session_id: str) -> _PipelineState:
+        with self._registry_lock:
+            pipe = self._pipelines.get(session_id)
+            if pipe is not None:
+                return pipe
+            desc = self._hub.get_session(session_id)
+            pipe = _PipelineState(
+                lexer=BracketCiteLexer(self._lexer_config),
+                fsm=CitationAnswerFsm(self._fsm_config),
+                retain_events=False,
+                canonical_events=None,
+            )
+            self._pipelines[desc.session_id] = pipe
+            return pipe
+
     def feed_chunk(
         self,
         session_id: str,
@@ -202,18 +224,10 @@ class GrateBoilerCiteCoordinator:
         finalize: bool = False,
         stage_adjustments: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            pipe = self._pipelines.get(session_id)
-            if pipe is None:
-                desc = self._hub.get_session(session_id)
-                pipe = _PipelineState(
-                    lexer=BracketCiteLexer(self._lexer_config),
-                    fsm=CitationAnswerFsm(self._fsm_config),
-                    retain_events=False,
-                    canonical_events=None,
-                )
-                self._pipelines[desc.session_id] = pipe
-
+        pipe = self._get_or_create_pipeline(session_id)
+        with pipe.lock:
+            if pipe.closed:
+                raise SessionClosedError(f"session '{session_id}' is closed")
             quarantined_utf8: list[QuarantineEntry] = []
             try:
                 intake = self._hub.ingest_chunk(session_id, chunk)
@@ -295,6 +309,8 @@ class GrateBoilerCiteCoordinator:
 
             if finalize and not stage_adjustments:
                 decisions.extend(self._arbiter.commit_staged(intake.session_id))
+            if finalize:
+                pipe.closed = True
 
             return self._format_step_output(
                 session_id=intake.session_id,
@@ -304,17 +320,8 @@ class GrateBoilerCiteCoordinator:
             )
 
     def commit_staged(self, session_id: str) -> dict[str, Any]:
-        with self._lock:
-            pipe = self._pipelines.get(session_id)
-            if pipe is None:
-                self._hub.get_session(session_id)
-                pipe = _PipelineState(
-                    lexer=BracketCiteLexer(self._lexer_config),
-                    fsm=CitationAnswerFsm(self._fsm_config),
-                    retain_events=False,
-                    canonical_events=None,
-                )
-                self._pipelines[session_id] = pipe
+        pipe = self._get_or_create_pipeline(session_id)
+        with pipe.lock:
             decisions = self._arbiter.commit_staged(session_id)
             return self._format_step_output(
                 session_id=session_id,
@@ -323,6 +330,109 @@ class GrateBoilerCiteCoordinator:
                 pipe=pipe,
             )
 
+    def abandon_session(self, session_id: str, *, reason: str = "stream cut without EOF") -> dict[str, Any]:
+        """Drain a cut/invalidated session and persist every unclosed frame for traceability.
+
+        Residual buffered bytes are run through the UTF-8 assembler, lexer, and FSM
+        finalizers so truncated citation/adjustment frames become
+        ``TRUNCATED_EOF_FRAME`` / ``SESSION_ABANDONED`` quarantine rows instead of
+        being dropped silently. Staged-but-uncommitted adjustments are evicted as
+        stale policy records. The session is closed afterwards.
+        """
+        pipe = self._get_or_create_pipeline(session_id)
+        with pipe.lock:
+            if pipe.closed:
+                # Idempotent: an already-abandoned/finalized session produces no new
+                # ledger rows, preserving the single-marker traceability invariant.
+                return self._format_step_output(
+                    session_id=session_id,
+                    decisions=[],
+                    utf8_quarantined=[],
+                    pipe=pipe,
+                )
+            desc = self._hub.get_session(session_id)
+            quarantined_utf8: list[QuarantineEntry] = []
+            residual_intake = self._hub.drain_residual(session_id)
+            all_chars = list(residual_intake.batch.chars)
+            all_anomalies = list(residual_intake.batch.anomalies)
+
+            tokens = pipe.lexer.feed(all_chars)
+            tokens.extend(pipe.lexer.finalize())
+            events = pipe.fsm.feed(tokens)
+            events.extend(pipe.fsm.finalize())
+            _record_canonical(pipe, events)
+
+            decisions: list[ArbitratedDecision] = []
+            for anomaly in all_anomalies:
+                entry = self._quarantine.quarantine_fragment(
+                    session_id=desc.session_id,
+                    unit_id=desc.unit_id,
+                    policy_version=desc.bound_policy_version,
+                    reason_code=QuarantineReasonCode.INVALID_UTF8_SEQUENCE,
+                    byte_start=anomaly.byte_start,
+                    byte_end=anomaly.byte_end,
+                    char_start=anomaly.char_offset,
+                    snippet=f"0x{anomaly.raw_hex}",
+                    detail=f"{anomaly.kind.value}: {anomaly.detail}",
+                )
+                quarantined_utf8.append(entry)
+
+            decisions.extend(
+                self._arbiter.arbitrate_events(
+                    session_id=desc.session_id,
+                    unit_id=desc.unit_id,
+                    bound_policy_version=desc.bound_policy_version,
+                    events=events,
+                )
+            )
+            # Evict any staged adjustments that never received a commit.
+            decisions.extend(
+                self._arbiter.invalidate_stale_session(
+                    desc.session_id,
+                    self._store.get_current_policy_version(),
+                )
+            )
+
+            # Always persist an abandonment marker so a cut session is auditable
+            # even when the residual stream contained no syntactically unclosed frame.
+            abandon_entry = self._quarantine.quarantine_fragment(
+                session_id=desc.session_id,
+                unit_id=desc.unit_id,
+                policy_version=desc.bound_policy_version,
+                reason_code=QuarantineReasonCode.SESSION_ABANDONED,
+                byte_start=desc.total_bytes_ingested,
+                byte_end=desc.total_bytes_ingested,
+                char_start=desc.total_chars_assembled,
+                snippet=f"session abandoned at byte {desc.total_bytes_ingested}",
+                detail=reason,
+            )
+            quarantined_utf8.append(abandon_entry)
+            self._hub.close_session(desc.session_id)
+            pipe.closed = True
+            return self._format_step_output(
+                session_id=session_id,
+                decisions=decisions,
+                utf8_quarantined=quarantined_utf8,
+                pipe=pipe,
+            )
+
+    def _invalidate_and_abandon(self, snapshot: PolicySnapshot) -> tuple[list[str], list[dict[str, Any]]]:
+        """Shared cutover path: mark stale sessions, then quarantine their open frames."""
+        stale_ids = self._hub.invalidate_stale_sessions(snapshot.policy_version)
+        evicted: list[dict[str, Any]] = []
+        for sid in stale_ids:
+            outcome = self.abandon_session(
+                sid,
+                reason=(
+                    f"policy cutover to v{snapshot.policy_version}: "
+                    "unclosed frames quarantined for traceability"
+                ),
+            )
+            # Surface every persisted ledger row (stale frames, truncated frames,
+            # and the SESSION_ABANDONED traceability marker).
+            evicted.extend(outcome.get("quarantined", []))
+        return stale_ids, evicted
+
     def revoke_sop(
         self,
         expected_version: int,
@@ -330,18 +440,15 @@ class GrateBoilerCiteCoordinator:
         revision: str,
         reason: str,
     ) -> dict[str, Any]:
-        with self._lock:
-            snapshot = self._store.revoke_sop(expected_version, doc_id, revision, reason)
-            stale_ids = self._hub.invalidate_stale_sessions(snapshot.policy_version)
-            evicted: list[dict[str, Any]] = []
-            for sid in list(self._pipelines):
-                for dec in self._arbiter.invalidate_stale_session(sid, snapshot.policy_version):
-                    evicted.append(dec.to_dict())
-            return {
-                "policy": snapshot.to_dict(),
-                "invalidated_sessions": stale_ids,
-                "evicted_adjustments": evicted,
-            }
+        # The store's own transaction lock serializes policy mutations. Session
+        # drains afterwards take per-session locks, never the global registry lock.
+        snapshot = self._store.revoke_sop(expected_version, doc_id, revision, reason)
+        stale_ids, evicted = self._invalidate_and_abandon(snapshot)
+        return {
+            "policy": snapshot.to_dict(),
+            "invalidated_sessions": stale_ids,
+            "evicted_adjustments": evicted,
+        }
 
     def rollback_policy(
         self,
@@ -349,18 +456,13 @@ class GrateBoilerCiteCoordinator:
         target_version: int,
         note: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
-            snapshot = self._store.rollback_policy(expected_version, target_version, note=note)
-            stale_ids = self._hub.invalidate_stale_sessions(snapshot.policy_version)
-            evicted: list[dict[str, Any]] = []
-            for sid in list(self._pipelines):
-                for dec in self._arbiter.invalidate_stale_session(sid, snapshot.policy_version):
-                    evicted.append(dec.to_dict())
-            return {
-                "policy": snapshot.to_dict(),
-                "invalidated_sessions": stale_ids,
-                "evicted_adjustments": evicted,
-            }
+        snapshot = self._store.rollback_policy(expected_version, target_version, note=note)
+        stale_ids, evicted = self._invalidate_and_abandon(snapshot)
+        return {
+            "policy": snapshot.to_dict(),
+            "invalidated_sessions": stale_ids,
+            "evicted_adjustments": evicted,
+        }
 
     def get_policy_snapshot(self, version: int | None = None) -> PolicySnapshot:
         return self._store.get_policy_snapshot(version)

@@ -1,4 +1,4 @@
-.PHONY: test demo bench fuzz serve clean
+.PHONY: test demo bench cbench replay fuzz serve clean
 
 PYTHONPATH := src
 
@@ -10,6 +10,12 @@ demo:
 
 bench:
 	PYTHONPATH=$(PYTHONPATH) python3 -m grate_boiler_cite.cli bench --items 600
+
+cbench:
+	PYTHONPATH=$(PYTHONPATH) python3 -m grate_boiler_cite.cli cbench --units 8 --frames 120 --shard-bytes 16
+
+replay:
+	PYTHONPATH=$(PYTHONPATH) python3 -m grate_boiler_cite.cli replay --seed 2026
 
 fuzz:
 	PYTHONPATH=$(PYTHONPATH) python3 -m grate_boiler_cite.cli fuzz --seed 42 --iterations 40

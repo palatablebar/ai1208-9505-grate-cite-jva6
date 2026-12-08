@@ -28,6 +28,7 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/sessions", "summary": "Open a boiler unit streaming QA session"},
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/chunks", "summary": "Ingest UTF-8 or base64 stream chunk"},
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/commit", "summary": "Commit staged adjustments for session"},
+    {"method": "POST", "path": "/api/v1/sessions/{session_id}/abandon", "summary": "Drain a cut session and quarantine every unclosed frame"},
     {"method": "GET", "path": "/api/v1/advice", "summary": "List committed executable adjustment advice sheets"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined fragments and reason aggregates"},
 ]
@@ -139,6 +140,13 @@ def _make_handler(coordinator: GrateBoilerCiteCoordinator) -> type[BaseHTTPReque
                 if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"] and parts[4] == "commit":
                     sid = parts[3]
                     result = coordinator.commit_staged(sid)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"] and parts[4] == "abandon":
+                    sid = parts[3]
+                    reason = str(body.get("reason", "abandoned via api"))
+                    result = coordinator.abandon_session(sid, reason=reason)
                     self._send_json(HTTPStatus.OK, result)
                     return
 

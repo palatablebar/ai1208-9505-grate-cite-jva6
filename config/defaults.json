@@ -3,7 +3,8 @@
     "max_session_buffer_bytes": 65536,
     "global_buffer_quota_bytes": 1048576,
     "compact_threshold_bytes": 8192,
-    "max_active_sessions": 64
+    "max_active_sessions": 64,
+    "checkpoint_min_interval_bytes": 4096
   },
   "parser": {
     "max_nesting_depth": 4,

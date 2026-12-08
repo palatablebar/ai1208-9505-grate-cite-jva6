@@ -59,4 +59,12 @@ coordinator.py 负责按管线顺序装配八个子包并暴露 CLI 与 HTTP 能
 ## 4. 性能与存储设计
 
 - 流式读缓冲采用 `bytearray` 与逻辑消费游标 `read_pos`，仅当已消费前缀达到压实阈值或全部消费完毕时才执行切片压实，保持线性 $O(N)$ 时间复杂度与受控峰值内存。
+- **多机组无护航并发**：协调器、接入枢纽与裁决器均改为“注册表锁 + 会话级 `RLock`”两级结构。注册表锁仅保护会话字典与全局配额计数，16 字节分片的解析、裁决与落盘在各机组会话锁内并行，不同机组不再争用全局锁。SQLite 策略快照与当前版本号在进程内按版本缓存（快照行只写一次，缓存严格一致），会话检查点按 `checkpoint_min_interval_bytes` 节流，消除每分片磁盘往返。
+- **进程级线性扩展**：单进程线程受 GIL 约束仅能保证“不塌方”，真实按机组分片部署时每机组运行独立协调器与 SQLite WAL 库（`cbench --mode process`），聚合吞吐随机组数提升而单会话 P95 尾时延与缓冲峰值保持不变。
 - SQLite 启用 `WAL` 日志模式与 `busy_timeout`，全部数据目录优先读取环境变量 `DATA_DIR` 或命令行 `--data-dir`，默认回落至系统临时目录，保证只读源码目录挂载环境下稳定运行。
+
+## 5. 断流与切版的未闭合帧追溯
+
+- 正常 `finalize` 走完整 UTF-8/词法/FSM 终结路径，EOF 未闭合帧产出 `TRUNCATED_EOF_FRAME` 隔离事件。
+- 规程废止或版本回滚导致的切版不再静默清空会话缓冲：`invalidate_stale_sessions` 仅翻转生命周期并保留 `BoundedByteRing` 残留字节，协调器随后 `abandon_session` 将残留字节排空经过完整装配器、词法与 FSM 终结，未闭合帧以 `TRUNCATED_EOF_FRAME` / `UNCLOSED_FRAME` 落盘，已暂存未提交调节帧以 `STALE_POLICY_VERSION` 落盘，并追加一条 `SESSION_ABANDONED` 追溯标记后才关闭会话。
+- 显式断流（HTTP `abandon` 或 CLI/API 调用）复用同一路径；`abandon_session` 幂等，重复调用不产生重复台账行，保证隔离台账在任意切分点下可复核、可重放（见 `fault_replay`）。

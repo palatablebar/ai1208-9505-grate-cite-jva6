@@ -46,6 +46,7 @@ class StreamHubConfig:
     compact_threshold_bytes: int = 8192
     max_active_sessions: int = 64
     strip_leading_bom: bool = True
+    checkpoint_min_interval_bytes: int = 4096
 
     def validate(self) -> None:
         if self.max_session_buffer_bytes < 64:
@@ -56,6 +57,8 @@ class StreamHubConfig:
             raise ValueError("compact_threshold_bytes must be >= 32")
         if self.max_active_sessions < 1:
             raise ValueError("max_active_sessions must be >= 1")
+        if self.checkpoint_min_interval_bytes < 0:
+            raise ValueError("checkpoint_min_interval_bytes must be >= 0")
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,7 @@ class _SessionLedger:
     session_id: str
     unit_id: str
     bound_policy_version: int
+    lock: threading.RLock
     early_emitted_chars: int = 0
     staged_adjustments: list[AdjustmentFrame] = field(default_factory=list)
     committed_count: int = 0
@@ -51,7 +52,9 @@ class AdviceCommitArbiter:
         self._store = store
         self._guard = guard
         self._quarantine = quarantine
-        self._lock = threading.RLock()
+        # Registry lock only guards the ledger map. Per-session serialization uses
+        # each ledger's own lock so independent boiler units never convoy.
+        self._registry_lock = threading.RLock()
         self._sessions: dict[str, _SessionLedger] = {}
 
     def register_session(
@@ -60,8 +63,9 @@ class AdviceCommitArbiter:
         unit_id: str,
         bound_policy_version: int,
     ) -> SessionArbiterSummary:
-        with self._lock:
+        with self._registry_lock:
             ledger = self._ensure_ledger(session_id, unit_id, bound_policy_version)
+        with ledger.lock:
             return self._summarize(ledger)
 
     def arbitrate_events(
@@ -74,8 +78,9 @@ class AdviceCommitArbiter:
         stage_adjustments: bool = False,
     ) -> list[ArbitratedDecision]:
         decisions: list[ArbitratedDecision] = []
-        with self._lock:
+        with self._registry_lock:
             ledger = self._ensure_ledger(session_id, unit_id, bound_policy_version)
+        with ledger.lock:
             for event in events:
                 if isinstance(event, NarrativeDelta):
                     decisions.append(self._handle_narrative(ledger, event))
@@ -101,9 +106,12 @@ class AdviceCommitArbiter:
 
     def commit_staged(self, session_id: str) -> list[ArbitratedDecision]:
         decisions: list[ArbitratedDecision] = []
-        with self._lock:
+        with self._registry_lock:
             ledger = self._sessions.get(session_id)
-            if ledger is None or not ledger.staged_adjustments:
+        if ledger is None:
+            return decisions
+        with ledger.lock:
+            if not ledger.staged_adjustments:
                 return decisions
             pending = list(ledger.staged_adjustments)
             ledger.staged_adjustments.clear()
@@ -117,10 +125,11 @@ class AdviceCommitArbiter:
         live_policy_version: int,
     ) -> list[ArbitratedDecision]:
         decisions: list[ArbitratedDecision] = []
-        with self._lock:
+        with self._registry_lock:
             ledger = self._sessions.get(session_id)
-            if ledger is None:
-                return decisions
+        if ledger is None:
+            return decisions
+        with ledger.lock:
             if ledger.bound_policy_version == live_policy_version:
                 return decisions
             ledger.stale_blocked = True
@@ -155,9 +164,12 @@ class AdviceCommitArbiter:
         return decisions
 
     def get_session_summary(self, session_id: str) -> SessionArbiterSummary | None:
-        with self._lock:
+        with self._registry_lock:
             ledger = self._sessions.get(session_id)
-            return None if ledger is None else self._summarize(ledger)
+        if ledger is None:
+            return None
+        with ledger.lock:
+            return self._summarize(ledger)
 
     def _handle_narrative(
         self,
@@ -422,6 +434,7 @@ class AdviceCommitArbiter:
                 session_id=session_id,
                 unit_id=unit_id,
                 bound_policy_version=bound_policy_version,
+                lock=threading.RLock(),
             )
             self._sessions[session_id] = ledger
         return ledger

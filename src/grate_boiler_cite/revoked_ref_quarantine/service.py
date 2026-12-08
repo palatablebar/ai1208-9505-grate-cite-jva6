@@ -24,6 +24,7 @@ _SEVERITY_BY_REASON: dict[QuarantineReasonCode, QuarantineSeverity] = {
     QuarantineReasonCode.REVOKED_SOP_REFERENCE: QuarantineSeverity.CRITICAL,
     QuarantineReasonCode.SAFETY_BOUND_VIOLATION: QuarantineSeverity.CRITICAL,
     QuarantineReasonCode.STALE_POLICY_VERSION: QuarantineSeverity.CRITICAL,
+    QuarantineReasonCode.SESSION_ABANDONED: QuarantineSeverity.CRITICAL,
 }
 
 
@@ -53,6 +54,9 @@ class RevokedRefQuarantineService:
 
     def __init__(self, store: BoilerAuditSqliteStore | None = None) -> None:
         self._store = store
+        # Only guards the in-memory fallback list and resync counters. The SQLite
+        # ledger serializes itself, so hot-path quarantines from different units do
+        # not convoy behind a service-wide Python lock around disk I/O.
         self._lock = threading.RLock()
         self._memory_entries: list[QuarantineEntry] = []
         self._resync_state: dict[str, ResyncRecord] = {}
@@ -82,34 +86,35 @@ class RevokedRefQuarantineService:
         safe_end = max(safe_start, int(byte_end))
         safe_char = max(0, int(char_start))
 
-        with self._lock:
-            if self._store is not None:
-                row: QuarantineLedgerRow = self._store.append_quarantine(
-                    session_id=session_id,
-                    unit_id=unit_id,
-                    policy_version=policy_version,
-                    reason_code=code.value,
-                    byte_start=safe_start,
-                    byte_end=safe_end,
-                    char_start=safe_char,
-                    snippet=safe_snippet,
-                    detail=detail,
-                )
-                entry = QuarantineEntry(
-                    record_id=row.record_id,
-                    session_id=row.session_id,
-                    unit_id=row.unit_id,
-                    policy_version=row.policy_version,
-                    reason_code=code,
-                    severity=severity,
-                    byte_start=row.byte_start,
-                    byte_end=row.byte_end,
-                    char_start=row.char_start,
-                    snippet=row.snippet,
-                    detail=row.detail,
-                    recorded_at=row.recorded_at,
-                )
-            else:
+        if self._store is not None:
+            # Disk write runs without the in-memory lock; SQLite serializes itself.
+            row: QuarantineLedgerRow = self._store.append_quarantine(
+                session_id=session_id,
+                unit_id=unit_id,
+                policy_version=policy_version,
+                reason_code=code.value,
+                byte_start=safe_start,
+                byte_end=safe_end,
+                char_start=safe_char,
+                snippet=safe_snippet,
+                detail=detail,
+            )
+            entry = QuarantineEntry(
+                record_id=row.record_id,
+                session_id=row.session_id,
+                unit_id=row.unit_id,
+                policy_version=row.policy_version,
+                reason_code=code,
+                severity=severity,
+                byte_start=row.byte_start,
+                byte_end=row.byte_end,
+                char_start=row.char_start,
+                snippet=row.snippet,
+                detail=row.detail,
+                recorded_at=row.recorded_at,
+            )
+        else:
+            with self._lock:
                 record_id = self._next_local_id
                 self._next_local_id += 1
                 entry = QuarantineEntry(
@@ -128,6 +133,7 @@ class RevokedRefQuarantineService:
                 )
                 self._memory_entries.append(entry)
 
+        with self._lock:
             prev = self._resync_state.get(session_id)
             next_count = 1 if prev is None else prev.resync_count + 1
             self._resync_state[session_id] = ResyncRecord(
@@ -136,7 +142,7 @@ class RevokedRefQuarantineService:
                 last_recovered_byte_offset=safe_end,
                 last_reason_code=code.value,
             )
-            return entry
+        return entry
 
     def get_resync_record(self, session_id: str) -> ResyncRecord | None:
         with self._lock:
@@ -150,27 +156,27 @@ class RevokedRefQuarantineService:
         limit: int = 200,
     ) -> list[QuarantineEntry]:
         target_reason = _coerce_reason(reason_code) if reason_code is not None else None
-        with self._lock:
-            if self._store is not None:
-                rows = self._store.list_quarantine(session_id=session_id, limit=limit)
-                entries = [
-                    QuarantineEntry(
-                        record_id=row.record_id,
-                        session_id=row.session_id,
-                        unit_id=row.unit_id,
-                        policy_version=row.policy_version,
-                        reason_code=_coerce_reason(row.reason_code),
-                        severity=self.severity_for(row.reason_code),
-                        byte_start=row.byte_start,
-                        byte_end=row.byte_end,
-                        char_start=row.char_start,
-                        snippet=row.snippet,
-                        detail=row.detail,
-                        recorded_at=row.recorded_at,
-                    )
-                    for row in rows
-                ]
-            else:
+        if self._store is not None:
+            rows = self._store.list_quarantine(session_id=session_id, limit=limit)
+            entries = [
+                QuarantineEntry(
+                    record_id=row.record_id,
+                    session_id=row.session_id,
+                    unit_id=row.unit_id,
+                    policy_version=row.policy_version,
+                    reason_code=_coerce_reason(row.reason_code),
+                    severity=self.severity_for(row.reason_code),
+                    byte_start=row.byte_start,
+                    byte_end=row.byte_end,
+                    char_start=row.char_start,
+                    snippet=row.snippet,
+                    detail=row.detail,
+                    recorded_at=row.recorded_at,
+                )
+                for row in rows
+            ]
+        else:
+            with self._lock:
                 entries = [
                     item
                     for item in self._memory_entries

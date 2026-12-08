@@ -39,6 +39,12 @@ PYTHONPATH=src python3 -m grate_boiler_cite.cli demo
 # 运行吞吐、P95 延迟与峰值内存基准测试
 PYTHONPATH=src python3 -m grate_boiler_cite.cli bench --items 600
 
+# 运行多机组并发基准（线程不塌方 + 进程级吞吐扩展 + 尾时延/内存上限校验）
+PYTHONPATH=src python3 -m grate_boiler_cite.cli cbench --units 8 --frames 120 --shard-bytes 16
+
+# 运行断流/切版未闭合帧隔离的确定性故障回放
+PYTHONPATH=src python3 -m grate_boiler_cite.cli replay --seed 2026
+
 # 运行随机任意切分等价性与畸形流隔离验证
 PYTHONPATH=src python3 -m grate_boiler_cite.cli fuzz --seed 42 --iterations 40
 

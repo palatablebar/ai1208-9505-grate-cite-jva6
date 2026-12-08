@@ -95,11 +95,20 @@ class _SessionSlot:
     state: SessionLifecycleState
     ring: BoundedByteRing
     assembler: IncrementalUtf8Assembler
+    lock: threading.RLock
     total_bytes_ingested: int = 0
+    last_checkpoint_bytes: int = -1
+    last_checkpoint_chars: int = -1
 
 
 class FurnaceStreamHub:
-    """Manages multi-unit isolated boiler QA sessions, policy pinning, and bounded buffers."""
+    """Manages multi-unit isolated boiler QA sessions, policy pinning, and bounded buffers.
+
+    Each session carries its own reentrant lock so concurrent feeds for different
+    boiler units never serialize on a hub-wide lock. The registry lock only guards
+    the session map and the global buffer quota counters; slot state is mutated
+    while holding the slot lock.
+    """
 
     def __init__(
         self,
@@ -109,7 +118,7 @@ class FurnaceStreamHub:
         self._store = store
         self._config = config or StreamHubConfig()
         self._config.validate()
-        self._lock = threading.RLock()
+        self._registry_lock = threading.RLock()
         self._sessions: dict[str, _SessionSlot] = {}
         self._global_buffered_bytes = 0
 
@@ -126,7 +135,7 @@ class FurnaceStreamHub:
         if not clean_unit:
             raise ValueError("unit_id must be non-empty")
         sid = (session_id or f"{clean_unit}-{uuid.uuid4().hex[:12]}").strip()
-        with self._lock:
+        with self._registry_lock:
             if sid in self._sessions:
                 raise StreamHubError(f"session '{sid}' already exists")
             active_count = sum(
@@ -149,6 +158,7 @@ class FurnaceStreamHub:
                 assembler=IncrementalUtf8Assembler(
                     Utf8AssemblerConfig(strip_leading_bom=self._config.strip_leading_bom)
                 ),
+                lock=threading.RLock(),
             )
             self._sessions[sid] = slot
             self._store.upsert_checkpoint(
@@ -159,34 +169,41 @@ class FurnaceStreamHub:
                 chars_consumed=0,
                 status="open",
             )
+            slot.last_checkpoint_bytes = 0
+            slot.last_checkpoint_chars = 0
             return self._describe_slot(slot)
 
     def push_raw(self, session_id: str, chunk: bytes | bytearray | memoryview) -> int:
         view = memoryview(chunk)
         incoming = len(view)
-        with self._lock:
+        with self._registry_lock:
             slot = self._require_open_slot(session_id)
+        with slot.lock:
             if incoming == 0:
                 return 0
-            if self._global_buffered_bytes + incoming > self._config.global_buffer_quota_bytes:
-                raise BackpressureQuotaError(
-                    "global",
-                    self._global_buffered_bytes,
-                    incoming,
-                    self._config.global_buffer_quota_bytes,
-                )
-            pushed = slot.ring.push(view)
-            self._global_buffered_bytes += pushed
+            with self._registry_lock:
+                if self._global_buffered_bytes + incoming > self._config.global_buffer_quota_bytes:
+                    raise BackpressureQuotaError(
+                        "global",
+                        self._global_buffered_bytes,
+                        incoming,
+                        self._config.global_buffer_quota_bytes,
+                    )
+                pushed = slot.ring.push(view)
+                self._global_buffered_bytes += pushed
             slot.total_bytes_ingested += pushed
             return pushed
 
     def drain_session(self, session_id: str, max_bytes: int | None = None) -> IntakeChunkResult:
-        with self._lock:
+        with self._registry_lock:
             slot = self._require_slot(session_id)
+        with slot.lock:
             if slot.state is SessionLifecycleState.CLOSED:
                 raise SessionClosedError(f"session '{session_id}' is closed")
             raw, compacted = slot.ring.drain(max_bytes=max_bytes)
-            self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
+            if raw:
+                with self._registry_lock:
+                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
             batch = (
                 slot.assembler.feed(raw)
                 if raw
@@ -199,14 +216,7 @@ class FurnaceStreamHub:
                     pending_bytes=slot.assembler.pending_bytes,
                 )
             )
-            self._store.upsert_checkpoint(
-                session_id=slot.session_id,
-                unit_id=slot.unit_id,
-                bound_policy_version=slot.bound_policy_version,
-                bytes_consumed=slot.assembler.byte_offset,
-                chars_consumed=slot.assembler.char_offset,
-                status=slot.state.value,
-            )
+            self._maybe_checkpoint(slot, force=False)
             return IntakeChunkResult(
                 session_id=slot.session_id,
                 unit_id=slot.unit_id,
@@ -222,17 +232,58 @@ class FurnaceStreamHub:
         session_id: str,
         chunk: bytes | bytearray | memoryview,
     ) -> IntakeChunkResult:
-        with self._lock:
-            self.push_raw(session_id, chunk)
-            return self.drain_session(session_id)
+        # Acquire the slot lock once for the whole push+drain so concurrent feeds
+        # for one session stay ordered while other sessions remain fully parallel.
+        with self._registry_lock:
+            slot = self._require_open_slot(session_id)
+        with slot.lock:
+            view = memoryview(chunk)
+            incoming = len(view)
+            if incoming:
+                with self._registry_lock:
+                    if self._global_buffered_bytes + incoming > self._config.global_buffer_quota_bytes:
+                        raise BackpressureQuotaError(
+                            "global",
+                            self._global_buffered_bytes,
+                            incoming,
+                            self._config.global_buffer_quota_bytes,
+                        )
+                    pushed = slot.ring.push(view)
+                    self._global_buffered_bytes += pushed
+                slot.total_bytes_ingested += pushed
+            raw, compacted = slot.ring.drain()
+            if raw:
+                with self._registry_lock:
+                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
+            batch = slot.assembler.feed(raw) if raw else AssemblerBatch(
+                text="",
+                chars=(),
+                anomalies=(),
+                bom_stripped=False,
+                bytes_consumed=0,
+                pending_bytes=slot.assembler.pending_bytes,
+            )
+            self._maybe_checkpoint(slot, force=False)
+            return IntakeChunkResult(
+                session_id=slot.session_id,
+                unit_id=slot.unit_id,
+                bound_policy_version=slot.bound_policy_version,
+                batch=batch,
+                buffered_bytes_after=slot.ring.unread_bytes,
+                total_bytes_ingested=slot.total_bytes_ingested,
+                compacted=compacted,
+            )
 
     def finalize_session(self, session_id: str) -> IntakeChunkResult:
-        with self._lock:
+        with self._registry_lock:
             slot = self._require_slot(session_id)
+        with slot.lock:
             if slot.state is SessionLifecycleState.CLOSED:
                 raise SessionClosedError(f"session '{session_id}' is closed")
             raw, compacted = slot.ring.drain()
-            self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
+            if raw:
+                with self._registry_lock:
+                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
             feed_batch = slot.assembler.feed(raw) if raw else None
             fin_batch = slot.assembler.finalize()
             if feed_batch is not None:
@@ -249,14 +300,7 @@ class FurnaceStreamHub:
 
             if slot.state is SessionLifecycleState.OPEN:
                 slot.state = SessionLifecycleState.FINALIZED
-            self._store.upsert_checkpoint(
-                session_id=slot.session_id,
-                unit_id=slot.unit_id,
-                bound_policy_version=slot.bound_policy_version,
-                bytes_consumed=slot.assembler.byte_offset,
-                chars_consumed=slot.assembler.char_offset,
-                status=slot.state.value,
-            )
+            self._maybe_checkpoint(slot, force=True)
             return IntakeChunkResult(
                 session_id=slot.session_id,
                 unit_id=slot.unit_id,
@@ -268,56 +312,98 @@ class FurnaceStreamHub:
             )
 
     def invalidate_stale_sessions(self, live_policy_version: int) -> list[str]:
+        """Mark every open session pinned to an older policy as invalidated.
+
+        Residual buffered bytes are preserved in the slot (not dropped) so the
+        coordinator can drain them through the full pipeline and persist any
+        unclosed frames to the quarantine ledger before the session is closed.
+        """
+        with self._registry_lock:
+            targets = [
+                slot
+                for slot in self._sessions.values()
+                if slot.state is SessionLifecycleState.OPEN
+                and slot.bound_policy_version != live_policy_version
+            ]
         invalidated: list[str] = []
-        with self._lock:
-            for slot in self._sessions.values():
+        for slot in targets:
+            with slot.lock:
                 if (
                     slot.state is SessionLifecycleState.OPEN
                     and slot.bound_policy_version != live_policy_version
                 ):
                     slot.state = SessionLifecycleState.INVALIDATED
-                    dropped = slot.ring.clear()
-                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - dropped)
-                    self._store.upsert_checkpoint(
-                        session_id=slot.session_id,
-                        unit_id=slot.unit_id,
-                        bound_policy_version=slot.bound_policy_version,
-                        bytes_consumed=slot.assembler.byte_offset,
-                        chars_consumed=slot.assembler.char_offset,
-                        status="stale_invalidated",
-                    )
+                    self._maybe_checkpoint(slot, force=True, status="stale_invalidated")
                     invalidated.append(slot.session_id)
         return invalidated
 
-    def close_session(self, session_id: str) -> None:
-        with self._lock:
+    def drain_residual(self, session_id: str) -> IntakeChunkResult:
+        """Drain any remaining buffered bytes (used when abandoning a cut session).
+
+        Unlike ``finalize_session`` this never flips lifecycle state and does not
+        call the assembler's EOF finalizer; it simply hands residual bytes to the
+        assembler so the coordinator can run lexer/FSM fault handling on them.
+        """
+        with self._registry_lock:
             slot = self._require_slot(session_id)
-            dropped = slot.ring.clear()
-            self._global_buffered_bytes = max(0, self._global_buffered_bytes - dropped)
-            slot.state = SessionLifecycleState.CLOSED
-            self._store.upsert_checkpoint(
+        with slot.lock:
+            raw, compacted = slot.ring.drain()
+            if raw:
+                with self._registry_lock:
+                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - len(raw))
+            batch = (
+                slot.assembler.feed(raw)
+                if raw
+                else AssemblerBatch(
+                    text="",
+                    chars=(),
+                    anomalies=(),
+                    bom_stripped=False,
+                    bytes_consumed=0,
+                    pending_bytes=slot.assembler.pending_bytes,
+                )
+            )
+            self._maybe_checkpoint(slot, force=True)
+            return IntakeChunkResult(
                 session_id=slot.session_id,
                 unit_id=slot.unit_id,
                 bound_policy_version=slot.bound_policy_version,
-                bytes_consumed=slot.assembler.byte_offset,
-                chars_consumed=slot.assembler.char_offset,
-                status="closed",
+                batch=batch,
+                buffered_bytes_after=slot.ring.unread_bytes,
+                total_bytes_ingested=slot.total_bytes_ingested,
+                compacted=compacted,
             )
 
+    def close_session(self, session_id: str) -> None:
+        with self._registry_lock:
+            slot = self._require_slot(session_id)
+        with slot.lock:
+            dropped = slot.ring.clear()
+            if dropped:
+                with self._registry_lock:
+                    self._global_buffered_bytes = max(0, self._global_buffered_bytes - dropped)
+            slot.state = SessionLifecycleState.CLOSED
+            self._maybe_checkpoint(slot, force=True, status="closed")
+
     def get_session(self, session_id: str) -> StreamSessionDescriptor:
-        with self._lock:
-            return self._describe_slot(self._require_slot(session_id))
+        with self._registry_lock:
+            slot = self._require_slot(session_id)
+        with slot.lock:
+            return self._describe_slot(slot)
 
     def list_sessions(self, unit_id: str | None = None) -> list[StreamSessionDescriptor]:
-        with self._lock:
-            return [
-                self._describe_slot(slot)
-                for slot in self._sessions.values()
-                if unit_id is None or slot.unit_id == unit_id
-            ]
+        with self._registry_lock:
+            slots = list(self._sessions.values())
+        results: list[StreamSessionDescriptor] = []
+        for slot in slots:
+            if unit_id is not None and slot.unit_id != unit_id:
+                continue
+            with slot.lock:
+                results.append(self._describe_slot(slot))
+        return results
 
     def memory_stats(self) -> dict[str, int]:
-        with self._lock:
+        with self._registry_lock:
             active = sum(
                 1 for slot in self._sessions.values() if slot.state is SessionLifecycleState.OPEN
             )
@@ -327,6 +413,37 @@ class FurnaceStreamHub:
                 "global_buffered_bytes": self._global_buffered_bytes,
                 "global_buffer_quota_bytes": self._config.global_buffer_quota_bytes,
             }
+
+    def _maybe_checkpoint(
+        self,
+        slot: _SessionSlot,
+        *,
+        force: bool,
+        status: str | None = None,
+    ) -> None:
+        bytes_consumed = slot.assembler.byte_offset
+        chars_consumed = slot.assembler.char_offset
+        if not force and (
+            bytes_consumed - slot.last_checkpoint_bytes
+            < self._config.checkpoint_min_interval_bytes
+        ):
+            return
+        if (
+            not force
+            and bytes_consumed == slot.last_checkpoint_bytes
+            and chars_consumed == slot.last_checkpoint_chars
+        ):
+            return
+        self._store.upsert_checkpoint(
+            session_id=slot.session_id,
+            unit_id=slot.unit_id,
+            bound_policy_version=slot.bound_policy_version,
+            bytes_consumed=bytes_consumed,
+            chars_consumed=chars_consumed,
+            status=status if status is not None else slot.state.value,
+        )
+        slot.last_checkpoint_bytes = bytes_consumed
+        slot.last_checkpoint_chars = chars_consumed
 
     def _require_slot(self, session_id: str) -> _SessionSlot:
         slot = self._sessions.get(session_id)

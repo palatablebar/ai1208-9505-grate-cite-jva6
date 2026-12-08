@@ -82,16 +82,26 @@ class TestFurnaceStreamHub(unittest.TestCase):
         self.assertEqual(out1, "一号炉排温度")
         self.assertEqual(out2, "二号炉排氧量")
 
-    def test_invalidate_stale_sessions_clears_buffers_and_blocks_new_writes(self) -> None:
+    def test_invalidate_stale_sessions_preserves_residual_and_blocks_new_writes(self) -> None:
         self.hub.open_session("G1", session_id="stale-1")
         self.hub.push_raw("stale-1", b"pending bytes")
         self.store.revoke_sop(1, "SOP-GRATE-02", "2026.02", "policy upgrade")
         invalidated = self.hub.invalidate_stale_sessions(live_policy_version=2)
         self.assertEqual(invalidated, ["stale-1"])
-        self.assertEqual(self.hub.get_session("stale-1").state, SessionLifecycleState.INVALIDATED)
-        self.assertEqual(self.hub.memory_stats()["global_buffered_bytes"], 0)
+        desc = self.hub.get_session("stale-1")
+        self.assertEqual(desc.state, SessionLifecycleState.INVALIDATED)
+        # Residual bytes are retained (not silently dropped) so the coordinator can
+        # drain them through the pipeline and quarantine unclosed frames.
+        self.assertEqual(desc.buffered_bytes, len(b"pending bytes"))
+        self.assertEqual(self.hub.memory_stats()["global_buffered_bytes"], len(b"pending bytes"))
         with self.assertRaises(SessionClosedError):
             self.hub.push_raw("stale-1", b"more")
+
+        residual = self.hub.drain_residual("stale-1")
+        self.assertEqual(residual.batch.text, "pending bytes")
+        self.assertEqual(self.hub.memory_stats()["global_buffered_bytes"], 0)
+        self.hub.close_session("stale-1")
+        self.assertEqual(self.hub.get_session("stale-1").state, SessionLifecycleState.CLOSED)
 
     def test_max_active_sessions_enforced_and_released_on_close(self) -> None:
         for idx in range(4):
@@ -101,6 +111,67 @@ class TestFurnaceStreamHub(unittest.TestCase):
         self.hub.close_session("cap-0")
         reopened = self.hub.open_session("G9", session_id="cap-new")
         self.assertEqual(reopened.unit_id, "G9")
+
+    def test_checkpoint_writes_are_throttled_but_final_state_is_flushed(self) -> None:
+        store = BoilerAuditSqliteStore(Path(self._tmp.name) / "throttle.sqlite3")
+        self.addCleanup(store.close)
+        hub = FurnaceStreamHub(
+            store,
+            StreamHubConfig(
+                max_session_buffer_bytes=4096,
+                global_buffer_quota_bytes=8192,
+                compact_threshold_bytes=4096,
+                max_active_sessions=4,
+                checkpoint_min_interval_bytes=256,
+            ),
+        )
+        hub.open_session("G1", session_id="throttle-1")
+        write_counter = {"n": 0}
+        original = store.upsert_checkpoint
+
+        def counting_upsert(*args, **kwargs):  # type: ignore[no-untyped-def]
+            write_counter["n"] += 1
+            return original(*args, **kwargs)
+
+        store.upsert_checkpoint = counting_upsert  # type: ignore[method-assign]
+        # 30 shards of 32 bytes = 960 bytes; without throttling this would be 30+
+        # checkpoint writes, with a 256-byte interval it must be far fewer.
+        for idx in range(30):
+            hub.ingest_chunk("throttle-1", bytes([65 + (idx % 26)]) * 32)
+        intermediate_writes = write_counter["n"]
+        self.assertLess(intermediate_writes, 30)
+        # Finalize forces a flush so the durable checkpoint reflects the true offset.
+        hub.finalize_session("throttle-1")
+        checkpoint = store.get_checkpoint("throttle-1")
+        self.assertEqual(checkpoint.bytes_consumed, 960)
+        self.assertEqual(checkpoint.status, "finalized")
+
+    def test_zero_interval_disables_throttling(self) -> None:
+        store = BoilerAuditSqliteStore(Path(self._tmp.name) / "nothrottle.sqlite3")
+        self.addCleanup(store.close)
+        hub = FurnaceStreamHub(
+            store,
+            StreamHubConfig(
+                max_session_buffer_bytes=4096,
+                global_buffer_quota_bytes=8192,
+                compact_threshold_bytes=4096,
+                max_active_sessions=4,
+                checkpoint_min_interval_bytes=0,
+            ),
+        )
+        hub.open_session("G1", session_id="nothrottle-1")
+        write_counter = {"n": 0}
+        original = store.upsert_checkpoint
+
+        def counting_upsert(*args, **kwargs):  # type: ignore[no-untyped-def]
+            write_counter["n"] += 1
+            return original(*args, **kwargs)
+
+        store.upsert_checkpoint = counting_upsert  # type: ignore[method-assign]
+        for _ in range(5):
+            hub.ingest_chunk("nothrottle-1", b"abcdefgh")
+        # With a zero interval every ingest advances the durable checkpoint.
+        self.assertGreaterEqual(write_counter["n"], 5)
 
     def test_finalize_and_unknown_session_error_handling(self) -> None:
         self.hub.open_session("G1", session_id="fin-1")

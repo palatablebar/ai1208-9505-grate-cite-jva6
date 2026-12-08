@@ -93,6 +93,12 @@ class BoilerAuditSqliteStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        # Version -> immutable policy snapshot cache. Hot streaming paths pin a
+        # policy version and re-read its snapshot on every citation; caching the
+        # parsed snapshot avoids a SQLite round-trip + JSON parse per frame while
+        # remaining strictly consistent because snapshots are write-once rows.
+        self._snapshot_cache: dict[int, PolicySnapshot] = {}
+        self._current_version_cache: int | None = None
         self._configure_wal()
         self._init_schema()
         self._seed_initial_policy(tuple(seed_sops) if seed_sops is not None else DEFAULT_SOPS)
@@ -107,6 +113,9 @@ class BoilerAuditSqliteStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA foreign_keys=ON")
+            # Keep transient materializations off disk to protect hot-path tail latency.
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-8000")
 
     def _init_schema(self) -> None:
         ddl = (
@@ -207,6 +216,7 @@ class BoilerAuditSqliteStore:
                 for doc in docs:
                     self._upsert_catalog_row(doc, version=1)
                 self._write_snapshot_locked(1, now, "initial_seed")
+                self._current_version_cache = 1
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -268,12 +278,14 @@ class BoilerAuditSqliteStore:
             "INSERT INTO policy_snapshots (version, created_at, note, docs_json) VALUES (?, ?, ?, ?)",
             (version, created_at, note, payload),
         )
-        return PolicySnapshot(
+        snapshot = PolicySnapshot(
             policy_version=version,
             created_at=created_at,
             note=note,
             documents=docs,
         )
+        self._snapshot_cache[version] = snapshot
+        return snapshot
 
     def get_journal_mode(self) -> str:
         with self._lock:
@@ -282,16 +294,24 @@ class BoilerAuditSqliteStore:
 
     def get_current_policy_version(self) -> int:
         with self._lock:
+            cached = self._current_version_cache
+            if cached is not None:
+                return cached
             row = self._conn.execute(
                 "SELECT current_version FROM policy_state WHERE id = 1"
             ).fetchone()
             if row is None:
                 raise AuditStoreError("policy_state row is missing")
-            return int(row["current_version"])
+            version = int(row["current_version"])
+            self._current_version_cache = version
+            return version
 
     def get_policy_snapshot(self, version: int | None = None) -> PolicySnapshot:
         with self._lock:
             target = version if version is not None else self.get_current_policy_version()
+            cached = self._snapshot_cache.get(target)
+            if cached is not None:
+                return cached
             row = self._conn.execute(
                 "SELECT version, created_at, note, docs_json FROM policy_snapshots WHERE version = ?",
                 (target,),
@@ -300,12 +320,14 @@ class BoilerAuditSqliteStore:
                 raise AuditStoreError(f"policy snapshot version {target} not found")
             raw_docs = json.loads(row["docs_json"])
             docs = tuple(SopDocumentRecord.from_dict(item) for item in raw_docs)
-            return PolicySnapshot(
+            snapshot = PolicySnapshot(
                 policy_version=int(row["version"]),
                 created_at=str(row["created_at"]),
                 note=str(row["note"]),
                 documents=docs,
             )
+            self._snapshot_cache[target] = snapshot
+            return snapshot
 
     def register_or_update_sop(
         self,
@@ -330,6 +352,7 @@ class BoilerAuditSqliteStore:
                     (next_version, now),
                 )
                 snapshot = self._write_snapshot_locked(next_version, now, note)
+                self._current_version_cache = next_version
                 self._conn.execute("COMMIT")
                 return snapshot
             except Exception:
@@ -376,6 +399,7 @@ class BoilerAuditSqliteStore:
                 snapshot = self._write_snapshot_locked(
                     next_version, now, f"revoke:{doc_id}#{revision}"
                 )
+                self._current_version_cache = next_version
                 self._conn.execute("COMMIT")
                 return snapshot
             except Exception:
@@ -418,6 +442,7 @@ class BoilerAuditSqliteStore:
                 )
                 rollback_note = note or f"rollback_to_v{target_version}"
                 snapshot = self._write_snapshot_locked(next_version, now, rollback_note)
+                self._current_version_cache = next_version
                 self._conn.execute("COMMIT")
                 return snapshot
             except Exception:
